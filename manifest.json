@@ -2,7 +2,7 @@
   "id": "session-file-review",
   "repo": "Guardian-J/ccgui-plugin-session-file-review",
   "name": "会话改动审查",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "tier": "js",
   "description": "按会话记录 AI 修改过的文件，点击弹窗查看改动内容。",
   "permissions": [

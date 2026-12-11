@@ -2,17 +2,20 @@
 // 约束：不能 import 任何模块，不能用 JSX；组件用 ctx.react.createElement 构建。
 //
 // 数据来源：ctx.hooks.registerTurnHooks().onRuntimeEvent 的 file-changed 事件
-// （引擎报告的编辑类工具调用），按会话归档到插件存储。
-// 接受 / 拒绝只记录审阅标记，不改动文件；本插件不调用 git 或其他外部命令。
+// （引擎报告的编辑类工具调用），按会话归档到插件存储。同一文件的每次编辑各记
+// 一条（时间 + 改动预览），不合并、不覆盖。只记录，不改动文件；本插件不调用
+// git 或其他外部命令。
 
 const STORAGE_KEY = "session-file-review.records.v1";
 const SESSION_SEPARATOR = "\u001f";
 const MAX_SESSIONS = 100;
 const MAX_FILES_PER_SESSION = 500;
+const MAX_EDITS_PER_FILE = 100;
 const MAX_SEEN_EVENTS = 1000;
 const MAX_PENDING_EVENTS = 500;
 const MAX_PREVIEW_CHARS = 9000;
-const MAX_TOTAL_PREVIEW_CHARS = 512 * 1024;
+// 逐次记录后预览总量远大于按文件合并时（实测两周约 160 万字符）。
+const MAX_TOTAL_PREVIEW_CHARS = 4 * 1024 * 1024;
 
 const FILE_CHANGES = { created: true, modified: true, deleted: true, touched: true };
 
@@ -42,7 +45,16 @@ const STYLES = `
 .sfr-modal{display:flex;flex-direction:column;width:min(960px,100%);max-height:min(80vh,760px);border:1px solid var(--color-separator-border);border-radius:10px;background:var(--color-background-primary-default);box-shadow:0 16px 48px rgba(0,0,0,.35);overflow:hidden;}
 .sfr-modal-head{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--color-separator-border);}
 .sfr-modal-title{flex:1;min-width:0;font-family:var(--font-mono);font-size:12px;overflow-wrap:anywhere;}
-.sfr-modal-body{flex:1;min-height:0;overflow:auto;margin:0;padding:8px 12px;font-family:var(--font-mono);font-size:11px;line-height:1.45;white-space:pre;color:var(--color-text-secondary);}
+.sfr-modal-body{flex:1;min-height:0;overflow:auto;margin:0;}
+.sfr-modal-note{display:block;padding:8px 12px;border-bottom:1px solid var(--color-separator-border);}
+.sfr-edit{border-bottom:1px solid var(--color-separator-border);}
+.sfr-edit:last-child{border-bottom:none;}
+.sfr-edit-head{display:flex;align-items:center;gap:6px;padding:6px 12px;cursor:pointer;user-select:none;list-style:none;font-size:11px;color:var(--color-text-secondary);}
+.sfr-edit-head::-webkit-details-marker{display:none;}
+.sfr-edit-head::before{content:"▸";color:var(--color-text-tertiary);font-size:10px;width:10px;flex-shrink:0;}
+.sfr-edit[open] > .sfr-edit-head::before{content:"▾";}
+.sfr-edit-head:hover{background:var(--color-background-primary-hover);}
+.sfr-preview{margin:0;padding:8px 12px;font-family:var(--font-mono);font-size:11px;line-height:1.45;white-space:pre;color:var(--color-text-secondary);}
 .sfr-preview-add{color:var(--color-status-lime-text);}
 .sfr-preview-del{color:var(--color-text-error-primary);}
 .sfr-preview-meta{color:var(--color-text-tertiary);}
@@ -76,13 +88,23 @@ function sessionKey(workspacePath, engine, sessionId) {
   return [pathKey(workspacePath), String(engine), String(sessionId)].join(SESSION_SEPARATOR);
 }
 
-function formatClock(iso) {
+// 同一天只显示时分；跨天补上月日（一个会话常常横跨多天，只看时分会误读）。
+function formatClock(iso, withSeconds = false) {
   const timestamp = Date.parse(iso);
   if (!Number.isFinite(timestamp)) return "—";
+  const date = new Date(timestamp);
+  const now = new Date();
+  const sameDay =
+    date.getFullYear() === now.getFullYear() && date.getMonth() === now.getMonth() && date.getDate() === now.getDate();
   try {
-    return new Date(timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    return date.toLocaleTimeString([], {
+      ...(sameDay ? {} : { month: "2-digit", day: "2-digit" }),
+      hour: "2-digit",
+      minute: "2-digit",
+      ...(withSeconds ? { second: "2-digit" } : {}),
+    });
   } catch {
-    return new Date(timestamp).toISOString().slice(11, 16);
+    return date.toISOString().slice(sameDay ? 11 : 5, withSeconds ? 19 : 16);
   }
 }
 
@@ -118,8 +140,44 @@ function previewLineClass(line) {
   return "";
 }
 
+/** 把一条文件记录归一成「逐次编辑」结构。旧结构只存了最后一次编辑的 preview
+ *  （更早的被覆盖，找不回来），这里折成一条编辑，保证每个文件至少有一条。 */
+function restoreFile(raw) {
+  const path = normalizePath(raw.path);
+  const change = FILE_CHANGES[raw.change] ? raw.change : "touched";
+  const legacy =
+    typeof raw.preview === "string" && raw.preview
+      ? [{ at: raw.lastAt, change, preview: raw.preview }]
+      : [{ at: raw.lastAt ?? raw.firstAt, change }];
+  const edits = (Array.isArray(raw.edits) ? raw.edits : legacy)
+    .map((edit) =>
+      edit && typeof edit === "object" && typeof edit.at === "string" && Number.isFinite(Date.parse(edit.at))
+        ? {
+            at: edit.at,
+            change: FILE_CHANGES[edit.change] ? edit.change : "touched",
+            ...(typeof edit.preview === "string" && edit.preview
+              ? { preview: edit.preview.slice(0, MAX_PREVIEW_CHARS) }
+              : {}),
+          }
+        : null,
+    )
+    .filter(Boolean)
+    .sort((left, right) => Date.parse(left.at) - Date.parse(right.at));
+  if (!edits.length) return null;
+  const overflow = raw.overflow === true || edits.length > MAX_EDITS_PER_FILE;
+  const kept = overflow ? edits.slice(-MAX_EDITS_PER_FILE) : edits;
+  return {
+    path,
+    change,
+    firstAt: Date.parse(raw.firstAt) < Date.parse(kept[0].at) ? raw.firstAt : kept[0].at,
+    lastAt: kept[kept.length - 1].at,
+    ...(overflow ? { overflow: true } : {}),
+    edits: kept,
+  };
+}
+
 function sanitizeRecords(raw) {
-  const records = { version: 1, sessions: {} };
+  const records = { version: 2, sessions: {} };
   if (!raw || typeof raw !== "object" || !raw.sessions || typeof raw.sessions !== "object") return records;
   for (const session of Object.values(raw.sessions)) {
     if (!session || typeof session !== "object") continue;
@@ -131,16 +189,8 @@ function sanitizeRecords(raw) {
     if (session.files && typeof session.files === "object") {
       for (const file of Object.values(session.files)) {
         if (!file || typeof file !== "object" || typeof file.path !== "string" || !file.path) continue;
-        const path = normalizePath(file.path);
-        files[path] = {
-          path,
-          change: FILE_CHANGES[file.change] ? file.change : "touched",
-          firstAt: typeof file.firstAt === "string" ? file.firstAt : new Date(0).toISOString(),
-          lastAt: typeof file.lastAt === "string" ? file.lastAt : new Date(0).toISOString(),
-          ...(typeof file.preview === "string" && file.preview
-            ? { preview: file.preview.slice(0, MAX_PREVIEW_CHARS) }
-            : {}),
-        };
+        const restored = restoreFile(file);
+        if (restored) files[restored.path] = restored;
       }
     }
     records.sessions[sessionKey(workspacePath, engine, sessionId)] = {
@@ -160,7 +210,7 @@ export default function activate(ctx) {
 
   ctx.theme.injectCss(STYLES);
 
-  let data = { version: 1, sessions: {} };
+  let data = { version: 2, sessions: {} };
   let active = { engine: null, sessionId: null };
   let loaded = false;
   let disposed = false;
@@ -187,17 +237,19 @@ export default function activate(ctx) {
     let total = 0;
     for (const session of Object.values(data.sessions)) {
       for (const file of Object.values(session.files)) {
-        if (!file.preview) continue;
-        total += file.preview.length;
-        entries.push(file);
+        for (const edit of file.edits) {
+          if (!edit.preview) continue;
+          total += edit.preview.length;
+          entries.push(edit);
+        }
       }
     }
     if (total <= MAX_TOTAL_PREVIEW_CHARS) return;
-    entries.sort((left, right) => Date.parse(left.lastAt) - Date.parse(right.lastAt));
-    for (const file of entries) {
+    entries.sort((left, right) => Date.parse(left.at) - Date.parse(right.at));
+    for (const edit of entries) {
       if (total <= MAX_TOTAL_PREVIEW_CHARS) break;
-      total -= file.preview.length;
-      delete file.preview;
+      total -= edit.preview.length;
+      delete edit.preview;
     }
   }
 
@@ -310,21 +362,33 @@ export default function activate(ctx) {
         ? event.occurredAt
         : new Date().toISOString();
     const occurredMs = Date.parse(occurredAt);
-    const existing = session.files[filePath];
-    const file = existing || {
+    const file = session.files[filePath] || {
       path: filePath,
       change: "touched",
       firstAt: occurredAt,
       lastAt: occurredAt,
+      edits: [],
     };
-
-    if (occurredMs >= Date.parse(file.lastAt)) file.lastAt = occurredAt;
-    file.change = mergeChange(file.change, event.change);
-    if (typeof event.preview === "string" && event.preview) {
-      file.preview = event.preview.slice(0, MAX_PREVIEW_CHARS);
-    } else {
-      delete file.preview;
+    const change = FILE_CHANGES[event.change] ? event.change : "touched";
+    const entry = {
+      at: occurredAt,
+      change,
+      ...(typeof event.preview === "string" && event.preview
+        ? { preview: event.preview.slice(0, MAX_PREVIEW_CHARS) }
+        : {}),
+    };
+    // 事件到达时宿主已盖上 occurredAt，正常按时间递增；乱序时按时间插回原位。
+    const edits = file.edits;
+    const next = edits.findIndex((edit) => Date.parse(edit.at) > occurredMs);
+    if (next === -1) edits.push(entry);
+    else edits.splice(next, 0, entry);
+    if (edits.length > MAX_EDITS_PER_FILE) {
+      edits.splice(0, edits.length - MAX_EDITS_PER_FILE);
+      file.overflow = true;
     }
+    if (occurredMs < Date.parse(file.firstAt)) file.firstAt = occurredAt;
+    file.lastAt = edits[edits.length - 1].at;
+    file.change = mergeChange(file.change, change);
     session.files[filePath] = file;
     session.updatedAt = Date.now();
 
@@ -380,6 +444,12 @@ export default function activate(ctx) {
     return Object.values(session.files).sort(
       (left, right) => Date.parse(right.lastAt) - Date.parse(left.lastAt),
     );
+  }
+
+  function editCount(session) {
+    let total = 0;
+    for (const file of Object.values(session.files)) total += file.edits.length;
+    return total;
   }
 
   const TAB_LABEL = "会话改动";
@@ -461,6 +531,7 @@ export default function activate(ctx) {
     const openFile = openPath && session ? session.files[openPath] : null;
     const summary = [
       `${files.length} 个文件`,
+      session ? `${editCount(session)} 次改动` : "",
       session ? `更新 ${formatClock(new Date(session.updatedAt).toISOString())}` : "",
     ]
       .filter(Boolean)
@@ -493,6 +564,7 @@ export default function activate(ctx) {
               { className: "sfr-modal-head" },
               h("span", { className: "sfr-modal-title" }, openFile.path),
               h("span", { className: "sfr-badge" }, changeLabel(openFile.change)),
+              h("span", { className: "sfr-hint" }, `共 ${openFile.edits.length} 次改动`),
               h(
                 "button",
                 {
@@ -503,18 +575,52 @@ export default function activate(ctx) {
                 "关闭",
               ),
             ),
-            openFile.preview
-              ? h(
-                  "pre",
-                  { className: "sfr-modal-body" },
-                  openFile.preview
-                    .split("\n")
-                    .slice(0, 800)
-                    .map((line, index) =>
-                      h("div", { key: index, className: previewLineClass(line) }, line.length ? line : " "),
+            h(
+              "div",
+              { className: "sfr-modal-body" },
+              openFile.overflow
+                ? h(
+                    "div",
+                    { className: "sfr-hint sfr-modal-note" },
+                    `更早的改动已超出单文件保留上限，这里只列出最近 ${MAX_EDITS_PER_FILE} 次。`,
+                  )
+                : null,
+              openFile.edits
+                .map((edit, index) => ({ edit, index }))
+                .reverse()
+                .map(({ edit, index }) =>
+                  h(
+                    "details",
+                    {
+                      key: `${edit.at}#${index}`,
+                      className: "sfr-edit",
+                      open: index === openFile.edits.length - 1,
+                    },
+                    h(
+                      "summary",
+                      { className: "sfr-edit-head" },
+                      h("span", null, `第 ${index + 1} 次改动 · ${formatClock(edit.at, true)}`),
+                      h("span", { className: "sfr-badge" }, changeLabel(edit.change)),
                     ),
-                )
-              : h("div", { className: "sfr-empty" }, "这次改动没有可展示的内容（引擎未提供编辑参数）。"),
+                    edit.preview
+                      ? h(
+                          "pre",
+                          { className: "sfr-preview" },
+                          edit.preview
+                            .split("\n")
+                            .slice(0, 800)
+                            .map((line, lineIndex) =>
+                              h("div", { key: lineIndex, className: previewLineClass(line) }, line.length ? line : " "),
+                            ),
+                        )
+                      : h(
+                          "div",
+                          { className: "sfr-empty" },
+                          "这次改动没有可展示的内容（引擎未提供编辑参数，或预览已按容量清理）。",
+                        ),
+                  ),
+                ),
+            ),
           ),
         )
       : null;
@@ -545,7 +651,7 @@ export default function activate(ctx) {
                 h(
                   "option",
                   { key: row.key, value: row.key },
-                  `${row.key === activeKey ? "当前 · " : ""}${sessionName(row)} · ${row.engine} · ${Object.keys(row.files).length} 个文件 · ${formatClock(new Date(row.updatedAt).toISOString())}`,
+                  `${row.key === activeKey ? "当前 · " : ""}${sessionName(row)} · ${row.engine} · ${Object.keys(row.files).length} 个文件 · ${editCount(row)} 次改动 · ${formatClock(new Date(row.updatedAt).toISOString())}`,
                 ),
               ),
             )
@@ -594,6 +700,7 @@ export default function activate(ctx) {
                   "div",
                   { className: "sfr-row-sub" },
                   h("span", { className: "sfr-badge" }, changeLabel(file.change)),
+                  h("span", { className: "sfr-hint" }, `改动 ${file.edits.length} 次`),
                   h("span", { className: "sfr-hint" }, `首次 ${formatClock(file.firstAt)}`),
                   h("span", { className: "sfr-hint" }, `最近 ${formatClock(file.lastAt)}`),
                 ),
